@@ -24,6 +24,12 @@ def llm_log(tmp_path, monkeypatch):
     return path
 
 
+@pytest.fixture(autouse=True)
+def no_tracing(monkeypatch):
+    """.env has real Langfuse keys: tests must never send traces. test_tracing.py turns it on with a fake client."""
+    monkeypatch.setattr(settings, "langfuse_tracing_enabled", False)
+
+
 async def fake_embed(texts):
     return [[1.0] + [0.0] * (settings.embedding_size - 1) for _ in texts]
 

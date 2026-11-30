@@ -59,6 +59,15 @@ class Settings(BaseSettings):
     jd_parser_timeout: int = 60        # seconds per try
     jd_max_file_bytes: int = 2_000_000
 
+    # Langfuse tracing (see docs/langfuse_plan.md). Off when the keys are missing
+    langfuse_public_key: str = ""
+    langfuse_secret_key: str = ""
+    langfuse_base_url: str = "https://cloud.langfuse.com"
+    langfuse_tracing_enabled: bool = True
+    langfuse_capture_content: bool = False  # questions, prompts, chunks, answers; on only for your own / golden data
+    langfuse_sample_rate: float = 1.0
+    langfuse_environment: str = "dev"
+
     # RAGAS judge, evals only (see docs/ragas_eval_plan.md). Another model family than the answer model (Qwen):
     # a model grading its own answers is too lenient
     judge_model_id: str = "openai/gpt-oss-120b"
