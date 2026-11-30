@@ -9,6 +9,7 @@ import logging
 
 from app.agents.planner_agent import PlannerAgent
 from app.agents.qa_agent import InvalidAnswer, QAAgent
+from app.core.tracing import content, current_trace_id, trace_request
 from app.models import User
 from app.schemas.plan import Plan
 from app.services.retriever_service import fetch_sections, search_chunks
@@ -62,7 +63,21 @@ async def fetch_chunks(user: User, question: str, plan: Plan | None, top_k: int,
 
 
 async def answer_question(user: User, question: str, agent: QAAgent, top_k: int = 5,
-                          document_hashes: list[str] | None = None, planner: PlannerAgent | None = None) -> dict:
+                          document_hashes: list[str] | None = None, planner: PlannerAgent | None = None,
+                          tags: list[str] | None = None, session_id: str | None = None) -> dict:
+    """One Langfuse trace "qa.ask" per question (tags / session_id: set by the evals). The result's "trace_id" is
+    internal like "chunks" (the RAGAS eval puts its scores on that trace)."""
+    with trace_request("qa.ask", user, tags=["qa", "planner" if planner else "plain", *(tags or [])],
+                       session_id=session_id, input=content({"question": question}),
+                       metadata={"top_k": top_k, "n_document_hashes": len(document_hashes or [])}) as root:
+        result = await _answer(user, question, agent, top_k, document_hashes, planner)
+        root.update(output={"found": result["found"], "n_chunks": len(result["chunks"]),
+                            "n_sources": len(result["sources"]), "answer": content(result["answer"])})
+        return {**result, "trace_id": current_trace_id()}
+
+
+async def _answer(user: User, question: str, agent: QAAgent, top_k: int, document_hashes: list[str] | None,
+                  planner: PlannerAgent | None) -> dict:
     plan = await make_plan(question, planner) if planner else None
     plan_out = {"route": plan.route, "sections": plan.sections, "fallback": plan.fallback} if plan else None
 

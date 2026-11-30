@@ -20,6 +20,7 @@ dependencies = [
     "qdrant-client>=1.20.0",
     "fastembed>=0.9.1",
     "langchain-openai>=1.8.5",
+    "langfuse==5.2.0",
 ]
 
 [dependency-groups]

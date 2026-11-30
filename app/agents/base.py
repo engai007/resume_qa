@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import json
 import logging
 import time
@@ -9,6 +10,7 @@ import openai
 from langchain_core.messages import SystemMessage
 
 from app.core.config import BASE_DIR, settings
+from app.core.tracing import content, observation
 from app.llm.huggingface import build_hf_chat
 from app.prompts import load_prompt
 
@@ -71,27 +73,51 @@ class BaseAgent:
         """Call the model with this agent's system prompt and log the call.
         Temporary errors (timeout, 502/503/504, ...) are tried again, see RETRY_WAITS and providers_for_tries.
         Every try is logged, failed ones with "error"; the last error is raised."""
-        messages = [SystemMessage(content=load_prompt(self.prompt)), *messages]
+        system = load_prompt(self.prompt)
+        messages = [SystemMessage(content=system), *messages]
         providers = self.providers_for_tries()
         for attempt, provider in enumerate(providers, start=1):
             start = time.perf_counter()
             stats = {"agent": self.name, "model": self.model_id, "provider": provider, "attempt": attempt}
-            try:
-                resp = await self.chat_for(provider).ainvoke(messages)
-            except Exception as e:
-                stats.update(seconds=round(time.perf_counter() - start, 1), error=error_name(e))
+            error = None
+            # one Langfuse generation per try: a retry shows as a failed generation + a new one
+            with observation(self.name, as_type="generation", model=self.model_id,
+                             model_parameters={"max_tokens": self.max_tokens, "temperature": self.temperature},
+                             version=prompt_version(self.prompt, system), input=content(as_dicts(messages)),
+                             metadata={"provider": provider, "attempt": attempt}) as gen:
+                try:
+                    resp = await self.chat_for(provider).ainvoke(messages)
+                except Exception as e:  # handled after the `with`, so the error text never reaches the trace
+                    error = e
+                    gen.update(level="ERROR", status_message=error_name(e))
+                else:
+                    usage = resp.usage_metadata or {}
+                    gen.update(output=content(resp.content),
+                               usage_details={"input": usage.get("input_tokens") or 0,
+                                              "output": usage.get("output_tokens") or 0})
+            if error is not None:
+                stats.update(seconds=round(time.perf_counter() - start, 1), error=error_name(error))
                 log_llm_call(stats)
                 other_provider_next = attempt < len(providers) and providers[attempt] != provider
-                if attempt == len(providers) or not (is_temporary(e) or (not_served_by_provider(e)
-                                                                         and other_provider_next)):
-                    raise
+                if attempt == len(providers) or not (is_temporary(error) or (not_served_by_provider(error)
+                                                                             and other_provider_next)):
+                    raise error
                 await asyncio.sleep(RETRY_WAITS[attempt - 1])
                 continue
-            usage = resp.usage_metadata or {}
             stats.update(input_tokens=usage.get("input_tokens"), output_tokens=usage.get("output_tokens"),
                          seconds=round(time.perf_counter() - start, 1))
             log_llm_call(stats)
             return resp.content, stats
+
+
+def prompt_version(name: str, text: str) -> str:
+    """"qa/system@3f9a1c2b": changes whenever the prompt file changes, so Langfuse can group calls by prompt
+    version (e.g. answer relevancy before / after a prompt rule)."""
+    return f"{name}@{hashlib.sha256(text.encode()).hexdigest()[:8]}"
+
+
+def as_dicts(messages: list) -> list[dict]:
+    return [{"role": m.type, "content": m.content} for m in messages]
 
 
 def error_name(e: Exception) -> str:

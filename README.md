@@ -75,3 +75,5 @@ uv run python scripts/show_chunks.py [document_id]     # save chunks + metadata 
 - Query planner (small LLM picks search vs. whole section, filters by section and candidate) - plan: [docs/planner_plan.md](docs/planner_plan.md)
 - Job description parser (`POST /api/v1/jds/upload`, .pdf / .txt → structured JD): [docs/jd_parser_plan.md](docs/jd_parser_plan.md)
 - JD matching (`POST /api/v1/jds/{id}/match`), every step with the full code: [docs/jd_matching_explained.md](docs/jd_matching_explained.md) (decisions + measurements: [docs/jd_matching_plan.md](docs/jd_matching_plan.md))
+- RAGAS eval (LLM judge: faithfulness, answer relevancy): [docs/ragas_eval_plan.md](docs/ragas_eval_plan.md)
+- Langfuse tracing (one trace per request, RAGAS scores on traces) - plan: [docs/langfuse_plan.md](docs/langfuse_plan.md)
