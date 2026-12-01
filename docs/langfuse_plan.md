@@ -117,9 +117,9 @@ rule" becomes a filter, not two JSON files.
    **type only** (`mark_error`): a message can echo request text. Tests: `tests/conftest.py` turns tracing off for
    every test (`.env` has real keys); `tests/test_tracing.py` (6, fake client). Live check: q01 → `qa.ask` with
    planner (groq, 546→14 tok) and qa (deepinfra, 831→35 tok), no text sent.
-3. Spans for `/qa/ask` (plan, retrieve) and `/search`.
+3. ✅ Spans for `/qa/ask` (`plan`, `retrieve` → `embed`, `qdrant`) and `/search` (root `search` → `embed`, `qdrant`). Counts and route only, no text. Gap spans so a trace adds up: `build_prompt`, `parse`, `check_sources` (under `qa.ask`), `retry_wait` (between LLM tries). Not traced: the login lookup before `qa.ask` starts.
 4. Spans for resume upload, JD upload, match.
-5. Evals: tags, session id, RAGAS scores on traces. Then the answer relevancy fix is measured in Langfuse.
+5. ✅ Evals: tags `eval` + `ragas` / `answer`, one session per run (`tracing.run_id`, e.g. `ragas-2026-12-01T10:30-planner`, also in the report JSON), `faithfulness` and `answer_relevancy` on each RAGAS trace (`tracing.score`), `flush()` at the end. Judge calls are not traced (own client). Next: measure the answer relevancy fix in Langfuse. Full suite 213 passed.
 
 ## 8. Risks
 

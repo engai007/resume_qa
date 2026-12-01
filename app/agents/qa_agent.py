@@ -1,6 +1,7 @@
 from langchain_core.messages import HumanMessage
 
 from app.agents.base import BaseAgent
+from app.core.tracing import observation
 from app.llm.json_output import extract_json
 
 
@@ -32,11 +33,14 @@ class QAAgent(BaseAgent):
     async def run(self, question: str, chunks: list[dict]) -> dict:
         """-> {"found": bool, "answer": str, "sources": [chunk numbers]} as the model wrote it (not checked yet).
         Errors from the model call itself (down, timeout) are raised as they are."""
-        raw, _ = await self.call_llm([HumanMessage(content=build_context(question, chunks))])
-        try:
-            reply = extract_json(raw)
-        except ValueError as e:  # also json.JSONDecodeError
-            raise InvalidAnswer(f"not JSON: {e}") from e
-        if not isinstance(reply, dict):
-            raise InvalidAnswer("reply is not a JSON object")
+        with observation("build_prompt", metadata={"n_chunks": len(chunks)}):
+            messages = [HumanMessage(content=build_context(question, chunks))]
+        raw, _ = await self.call_llm(messages)
+        with observation("parse"):
+            try:
+                reply = extract_json(raw)
+            except ValueError as e:  # also json.JSONDecodeError
+                raise InvalidAnswer(f"not JSON: {e}") from e
+            if not isinstance(reply, dict):
+                raise InvalidAnswer("reply is not a JSON object")
         return reply

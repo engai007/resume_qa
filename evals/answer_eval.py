@@ -30,6 +30,7 @@ from sqlalchemy import select  # noqa: E402
 
 from app.agents.planner_agent import PlannerAgent  # noqa: E402
 from app.agents.qa_agent import QAAgent  # noqa: E402
+from app.core import tracing  # noqa: E402
 from app.db.database import SessionLocal, engine  # noqa: E402
 from app.db.qdrant import qdrant  # noqa: E402
 from app.models import User  # noqa: E402
@@ -55,7 +56,7 @@ def build_questions(retrieval: dict, extra: dict) -> list[dict]:
     for q in retrieval["questions"]:
         # pinned to the golden resumes: the eval user is a recruiter, who can read every user's resumes
         out.append({"id": q["id"], "kind": "answerable" if q["expected"] else "no_answer", "type": q["type"],
-                    "question": q["question"],
+                    "question": q["question"], "reference": q.get("reference"),
                     "hashes": list(docs.values()),
                     "expected": [{"document_hash": docs[e["document"]], "contains": e["contains"]} for e in q["expected"]]})
     for q in extra["questions"]:
@@ -79,11 +80,13 @@ async def eval_user(email: str) -> User:
     return user
 
 
-async def ask_one(q: dict, user: User, qa: QAAgent, planner: PlannerAgent | None, top_k: int, sem) -> dict:
+async def ask_one(q: dict, user: User, qa: QAAgent, planner: PlannerAgent | None, top_k: int, sem,
+                  session_id: str | None = None) -> dict:
     async with sem:
         start = time.perf_counter()
         try:
-            r = await answer_question(user, q["question"], qa, top_k, q["hashes"], planner)
+            r = await answer_question(user, q["question"], qa, top_k, q["hashes"], planner,
+                                      tags=["eval", "answer"], session_id=session_id)
             error = None
         except Exception as e:  # counted as a wrong answer, not fatal
             r, error = {"found": False, "answer": "", "sources": [], "plan": None}, type(e).__name__
@@ -123,9 +126,10 @@ async def main(args):
     qa, sem, reports = QAAgent(), asyncio.Semaphore(CONCURRENCY), {}
     for mode in modes:
         planner = PlannerAgent() if mode == "planner" else None
-        rows = await asyncio.gather(*(ask_one(q, user, qa, planner, args.top_k, sem) for q in questions))
+        session_id = tracing.run_id("answer", mode)
+        rows = await asyncio.gather(*(ask_one(q, user, qa, planner, args.top_k, sem, session_id) for q in questions))
         reports[mode] = {"date": date.today().isoformat(), "mode": mode, "top_k": args.top_k,
-                         "summary": summary(rows), "questions": rows}
+                         "session_id": session_id, "summary": summary(rows), "questions": rows}
         out = ROOT / "outputs" / "evals" / f"{date.today().isoformat()}__answer__{mode}.json"
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(json.dumps(reports[mode], indent=2, ensure_ascii=False))
@@ -148,6 +152,10 @@ async def main(args):
                     else "no source hit" if r["kind"] == "answerable" and r["ok"] else f"found={r['found']}")
             plan = f"{r['plan']['route']} {r['plan']['sections']}" if r.get("plan") else "-"
             print(f"  {r['id']}  {r['question'][:50]:<50}  {what}  [{plan}]{'  ERROR ' + r['error'] if r['error'] else ''}")
+
+    if tracing.tracing_on():
+        print("\nlangfuse sessions: " + ", ".join(reports[m]["session_id"] for m in modes))
+    tracing.flush()  # send the last traces before the script exits
 
     await qdrant.close()
     await engine.dispose()

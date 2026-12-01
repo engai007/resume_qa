@@ -15,6 +15,7 @@ Rules:
 """
 import logging
 from contextlib import contextmanager
+from datetime import datetime
 from functools import cache
 
 from langfuse import Langfuse, propagate_attributes
@@ -98,6 +99,21 @@ def trace_request(name: str, user=None, tags: list[str] | None = None, session_i
 
 def current_trace_id() -> str | None:
     return get_langfuse().get_current_trace_id() if tracing_on() else None
+
+
+def score(trace_id: str | None, name: str, value: float | None, comment: str | None = None,
+          metadata: dict | None = None) -> None:
+    """Put a number on a trace (the evals: faithfulness, answer_relevancy). Skipped when off or nothing to put.
+    comment is text (goes through content()); metadata should hold numbers only."""
+    if tracing_on() and trace_id and value is not None:
+        get_langfuse().create_score(trace_id=trace_id, name=name, value=value, data_type="NUMERIC",
+                                    comment=content(comment), metadata=metadata)
+
+
+def run_id(eval_name: str, mode: str) -> str:
+    """One Langfuse session per eval run, e.g. "ragas-2026-12-01T10:30-planner": every question of the run
+    groups under it, and two runs on the same day stay apart (before / after a prompt change)."""
+    return f"{eval_name}-{datetime.now().isoformat(timespec='minutes')}-{mode}"
 
 
 def check_connection() -> None:
