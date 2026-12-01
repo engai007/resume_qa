@@ -182,7 +182,7 @@ Run it by hand after a prompt / retrieval change, not on every commit.
    shared by the QA agent and the eval, so the judge sees the same chunk text. `--part match` comes with step 4.
 3. Run on 37 questions, planner on and off. **Hand-check ~10 judgements** (section 4). Write the results here.
 4. Phase 2: verdict faithfulness + the code check for gaps.
-5. Phase 3: reference answers, context precision / recall.
+5. ✅ Phase 3: a one-line `reference` for the 25 answerable golden questions (retrieval_golden v6, drafted from the golden chunks: review them), `context_recall` (with the reference statements missing from the chunks) and `context_precision` (with each chunk's verdict). Both on the Langfuse trace as scores, details in the comment. List questions have no reference: no context scores.
 6. Later: push the scores to Langfuse traces (observability plan).
 
 ## 11. Risks

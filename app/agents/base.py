@@ -102,7 +102,8 @@ class BaseAgent:
                 if attempt == len(providers) or not (is_temporary(error) or (not_served_by_provider(error)
                                                                              and other_provider_next)):
                     raise error
-                await asyncio.sleep(RETRY_WAITS[attempt - 1])
+                with observation("retry_wait", metadata={"after_attempt": attempt}):
+                    await asyncio.sleep(RETRY_WAITS[attempt - 1])
                 continue
             stats.update(input_tokens=usage.get("input_tokens"), output_tokens=usage.get("output_tokens"),
                          seconds=round(time.perf_counter() - start, 1))

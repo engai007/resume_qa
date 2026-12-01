@@ -9,7 +9,7 @@ import logging
 
 from app.agents.planner_agent import PlannerAgent
 from app.agents.qa_agent import InvalidAnswer, QAAgent
-from app.core.tracing import content, current_trace_id, trace_request
+from app.core.tracing import content, current_trace_id, observation, trace_request
 from app.models import User
 from app.schemas.plan import Plan
 from app.services.retriever_service import fetch_sections, search_chunks
@@ -78,11 +78,15 @@ async def answer_question(user: User, question: str, agent: QAAgent, top_k: int 
 
 async def _answer(user: User, question: str, agent: QAAgent, top_k: int, document_hashes: list[str] | None,
                   planner: PlannerAgent | None) -> dict:
-    plan = await make_plan(question, planner) if planner else None
-    plan_out = {"route": plan.route, "sections": plan.sections, "fallback": plan.fallback} if plan else None
+    with observation("plan") as span:
+        plan = await make_plan(question, planner) if planner else None
+        plan_out = {"route": plan.route, "sections": plan.sections, "fallback": plan.fallback} if plan else None
+        span.update(output=plan_out)
 
     try:
-        chunks, truncated = await fetch_chunks(user, question, plan, top_k, document_hashes)
+        with observation("retrieve") as span:
+            chunks, truncated = await fetch_chunks(user, question, plan, top_k, document_hashes)
+            span.update(output={"n_chunks": len(chunks), "truncated": truncated})
     except Exception as e:
         raise AnswerUnavailable(f"search failed: {e}") from e
     # "chunks": every chunk the answer model saw (not only the cited ones). Internal, for the RAGAS eval: AskResponse
@@ -99,15 +103,16 @@ async def _answer(user: User, question: str, agent: QAAgent, top_k: int, documen
         raise AnswerUnavailable(f"LLM failed: {e}") from e
 
     # don't trust the reply blindly: only real chunk numbers, and an answer must point at one
-    numbers = source_numbers(reply.get("sources"), len(chunks))
-    found = reply.get("found") is True and bool(numbers)
-    if found:
-        answer = str(reply.get("answer") or "").strip()
-    elif reply.get("found") is True:  # claimed an answer without a real source
-        answer = NOT_SUPPORTED
-    else:
-        answer = str(reply.get("answer") or "").strip() or NOT_SUPPORTED
-    sources = [{"n": n, **{k: chunks[n - 1][k] for k in
-                           ("document_id", "document_hash", "candidate_name", "chunk_index", "section", "text")}}
-               for n in numbers] if found else []
+    with observation("check_sources"):
+        numbers = source_numbers(reply.get("sources"), len(chunks))
+        found = reply.get("found") is True and bool(numbers)
+        if found:
+            answer = str(reply.get("answer") or "").strip()
+        elif reply.get("found") is True:  # claimed an answer without a real source
+            answer = NOT_SUPPORTED
+        else:
+            answer = str(reply.get("answer") or "").strip() or NOT_SUPPORTED
+        sources = [{"n": n, **{k: chunks[n - 1][k] for k in
+                               ("document_id", "document_hash", "candidate_name", "chunk_index", "section", "text")}}
+                   for n in numbers] if found else []
     return {**result, "found": found, "answer": answer, "sources": sources}

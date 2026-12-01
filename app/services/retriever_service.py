@@ -13,6 +13,7 @@ from typing import Literal
 from qdrant_client import models
 
 from app.core.config import settings
+from app.core.tracing import observation
 from app.db.qdrant import qdrant
 from app.embeddings import embed_query, sparse_embed_query
 from app.models import User
@@ -57,23 +58,29 @@ async def search_chunks(user: User, query: str, top_k: int = 5, document_hashes:
     """Best matching chunks the user may read (optionally only the given resumes / sections)."""
     flt = build_filter(user, document_hashes, sections)
 
-    if mode == "dense":
-        response = await qdrant.query_points(settings.qdrant_collection, query=await embed_query(query),
-                                             using=DENSE, query_filter=flt, limit=top_k, with_payload=True)
-    elif mode == "sparse":
-        response = await qdrant.query_points(settings.qdrant_collection, query=await sparse_embed_query(query),
-                                             using=SPARSE, query_filter=flt, limit=top_k, with_payload=True)
-    else:
-        response = await qdrant.query_points(
-            settings.qdrant_collection,
-            prefetch=[  # run both searches first, each with the same filter
-                models.Prefetch(query=await embed_query(query), using=DENSE, filter=flt, limit=CANDIDATES),
-                models.Prefetch(query=await sparse_embed_query(query), using=SPARSE, filter=flt, limit=CANDIDATES),
-            ],
-            query=models.RrfQuery(rrf=models.Rrf(weights=RRF_WEIGHTS)),  # then Qdrant merges the lists by rank
-            limit=top_k,
-            with_payload=True,
-        )
+    with observation("embed", as_type="embedding", metadata={"mode": mode}):
+        dense = await embed_query(query) if mode != "sparse" else None
+        sparse = await sparse_embed_query(query) if mode != "dense" else None
+
+    with observation("qdrant", as_type="retriever", metadata={"mode": mode, "top_k": top_k}) as span:
+        if mode == "dense":
+            response = await qdrant.query_points(settings.qdrant_collection, query=dense,
+                                                 using=DENSE, query_filter=flt, limit=top_k, with_payload=True)
+        elif mode == "sparse":
+            response = await qdrant.query_points(settings.qdrant_collection, query=sparse,
+                                                 using=SPARSE, query_filter=flt, limit=top_k, with_payload=True)
+        else:
+            response = await qdrant.query_points(
+                settings.qdrant_collection,
+                prefetch=[  # run both searches first, each with the same filter
+                    models.Prefetch(query=dense, using=DENSE, filter=flt, limit=CANDIDATES),
+                    models.Prefetch(query=sparse, using=SPARSE, filter=flt, limit=CANDIDATES),
+                ],
+                query=models.RrfQuery(rrf=models.Rrf(weights=RRF_WEIGHTS)),  # then Qdrant merges the lists by rank
+                limit=top_k,
+                with_payload=True,
+            )
+        span.update(output={"n_hits": len(response.points)})
     return [to_result(point, round(point.score, 4)) for point in response.points]
 
 
