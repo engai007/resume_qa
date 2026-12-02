@@ -332,6 +332,19 @@
         {"document": "resume_a", "contains": "Total experience:"},
         {"document": "resume_b", "contains": "Total experience:"}
       ]
+    },
+    {
+      "id": "q35",
+      "type": "company",
+      "question": "What did the candidate do at Tradeindia?",
+      "document": "resume_b",
+      "reference": "At Tradeindia Yogesh built AELMS (a lead management system), a real-time chatting and communication system, and a Sales Force Automation platform. He also received a Best Employee Award at Tradeindia.",
+      "expected": [
+        {"document": "resume_b", "contains": "Project: AELMS"},
+        {"document": "resume_b", "contains": "Project: Real-time Chatting"},
+        {"document": "resume_b", "contains": "Project: Sales Force Automation"},
+        {"document": "resume_b", "contains": "Best Employee Award"}
+      ]
     }
   ]
 }

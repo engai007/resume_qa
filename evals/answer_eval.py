@@ -50,6 +50,13 @@ def source_hit(sources: list[dict], expected: list[dict]) -> bool:
                for s in sources for e in expected)
 
 
+def list_reference(question: str, items: list) -> str:
+    """A list question's reference answer for RAGAS, from its golden items (first spelling of each):
+    "give me all projects user has worked upon: Alpha Zulu, QC, IHRE." """
+    names = [i if isinstance(i, str) else i[0] for i in items]
+    return f"{question.strip().rstrip('?').strip()}: {', '.join(names)}."
+
+
 def build_questions(retrieval: dict, extra: dict) -> list[dict]:
     docs = retrieval["documents"]
     out = []
@@ -57,10 +64,11 @@ def build_questions(retrieval: dict, extra: dict) -> list[dict]:
         # pinned to the golden resumes: the eval user is a recruiter, who can read every user's resumes
         out.append({"id": q["id"], "kind": "answerable" if q["expected"] else "no_answer", "type": q["type"],
                     "question": q["question"], "reference": q.get("reference"),
-                    "hashes": list(docs.values()),
+                    "hashes": [docs[q["document"]]] if q.get("document") else list(docs.values()),  # one resume
                     "expected": [{"document_hash": docs[e["document"]], "contains": e["contains"]} for e in q["expected"]]})
     for q in extra["questions"]:
         out.append({"id": q["id"], "kind": "list", "type": "list", "question": q["question"],
+                    "reference": list_reference(q["question"], q["items"]),
                     "hashes": [docs[q["document"]]] if q["document"] else list(docs.values()), "items": q["items"]})
     return out
 

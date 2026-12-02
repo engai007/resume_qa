@@ -12,10 +12,14 @@ golden questions, and answers that came back found=false (nothing to judge).
 Per question:
   faithfulness      supported claims / all claims, judged against EVERY chunk the answer model saw (header included)
   answer_relevancy  how well questions written from the answer match the real one (bge cosine; read it relatively)
-Questions with a golden `reference` answer (evals/retrieval_golden.json, the answerable ones) also get:
+Answerable questions (they have a golden `reference` in evals/retrieval_golden.json) also get:
   context_recall    reference statements found in the chunks / all reference statements (did retrieval fetch it all?)
   context_precision average precision of the chunks' useful (1) / not useful (0) verdicts (useful chunks ranked first?)
-Each question: 1-2 app LLM calls + ~5 judge calls (+1 + one per chunk with a reference).
+Answerable + list questions (list: reference built from the golden items) also get (docs/answer_correctness_plan.md):
+  reference_coverage   reference claims found in the answer / reference claims (did the answer miss something?)
+  factual_correctness  RAGAS FactualCorrectness, F1 of the answer's claims vs the reference's
+  answer_correctness   RAGAS AnswerCorrectness: 0.75 * TP/FP/FN F1 + 0.25 * bge similarity to the reference
+Each question: 1-2 app LLM calls + ~5 judge calls (+1 + one per chunk for context, +7 for correctness).
 Saves outputs/evals/<date>__ragas__<mode>.json (questions, answers, scores, unsupported claims; no chunk text).
 Every score also goes on the question's Langfuse trace, with the details as the score's comment.
 """
@@ -34,7 +38,9 @@ sys.path.insert(0, str(ROOT))
 
 from evals.ragas_adapters import BgeEmbeddings, judge_model_name, make_judge  # noqa: E402  (sets RAGAS_DO_NOT_TRACK)
 import numpy as np  # noqa: E402
-from ragas.metrics.collections import AnswerRelevancy, ContextPrecision, ContextRecall, Faithfulness  # noqa: E402
+from ragas.metrics.collections import (AnswerCorrectness, AnswerRelevancy, ContextPrecision, ContextRecall,  # noqa: E402
+                                       FactualCorrectness, Faithfulness)
+from ragas.metrics.utils import fbeta_score  # noqa: E402
 from ragas.metrics.collections.answer_relevancy.util import AnswerRelevanceInput, AnswerRelevanceOutput  # noqa: E402
 from ragas.metrics.collections.context_precision.util import ContextPrecisionInput, ContextPrecisionOutput  # noqa: E402
 from ragas.metrics.collections.context_recall.util import ContextRecallInput, ContextRecallOutput  # noqa: E402
@@ -50,7 +56,8 @@ from evals.answer_eval import eval_user, load_questions  # noqa: E402
 CONCURRENCY = 3
 LOW_FAITHFULNESS = 0.9  # below this: read the question (plan §6)
 LOWEST_RELEVANCY = 8  # print this many lowest answer_relevancy questions, with the questions the judge wrote
-METRICS = ("faithfulness", "answer_relevancy", "context_recall", "context_precision")
+METRICS = ("faithfulness", "answer_relevancy", "context_recall", "context_precision",
+           "reference_coverage", "factual_correctness", "answer_correctness")
 
 MARKERS = re.compile(r"\s*\[\d+(?:\s*,\s*\d+)*\]")
 
@@ -146,14 +153,96 @@ async def judge_context(sample: dict, recall: ContextRecall, precision: ContextP
             "context_precision": number(prec), "chunk_verdicts": verdicts}
 
 
+async def check_claims(text: str, against: str, metric: FactualCorrectness) -> list[dict]:
+    """One FactualCorrectness check: split `text` into claims, then the judge says whether `against` supports each.
+    -> [{"claim", "ok"}]"""
+    claims = await metric._decompose_claims(text)
+    if not claims:
+        return []
+    verdicts = await metric._verify_claims(claims, against)
+    return [{"claim": v.statement, "ok": bool(v.verdict)} for v in verdicts.statements]
+
+
+async def factual_correctness(sample: dict, metric: FactualCorrectness) -> dict:
+    """FactualCorrectness (mode f1, the default) in its two checks, keeping each claim's verdict, + reference_coverage.
+    See docs/answer_correctness_plan.md §3: RAGAS's recall counts TP on the answer's claims and FN on the
+    reference's, so the clean "did the answer miss something?" is coverage, counted on the reference's claims only."""
+    answer_claims = await check_claims(sample["response"], sample["reference"], metric)  # TP / FP
+    reference_claims = await check_claims(sample["reference"], sample["response"], metric)  # FN (RAGAS, answer alone)
+    # coverage: the same reference claims, checked against the question + answer. A short answer like "Yogesh" only
+    # supports "Yogesh is based in Delhi" next to its question "Who is based in Delhi?" (plan §10, cause 2)
+    with_question = f"Question: {sample['user_input']}\nAnswer: {sample['response']}"
+    covered = []
+    if reference_claims:
+        verdicts = await metric._verify_claims([c["claim"] for c in reference_claims], with_question)
+        covered = [bool(v.verdict) for v in verdicts.statements]
+    tp = sum(c["ok"] for c in answer_claims)
+    fp = len(answer_claims) - tp
+    fn = sum(not c["ok"] for c in reference_claims)
+    return {"factual_correctness": number(np.round(fbeta_score(tp, fp, fn, metric.beta), 2)),
+            "reference_coverage": number(sum(covered) / len(covered)) if covered else None,
+            "answer_claims": [{"claim": c["claim"], "in_reference": c["ok"]} for c in answer_claims],
+            "reference_claims": [{"claim": c["claim"], "in_answer": ok, "in_answer_alone": c["ok"]}
+                                 for c, ok in zip(reference_claims, covered)]}
+
+
+async def answer_correctness(sample: dict, metric: AnswerCorrectness) -> dict:
+    """AnswerCorrectness' steps, keeping the TP / FP / FN statements and both parts of the score.
+    Score = weights[0] * factuality (F1 of TP / FP / FN) + weights[1] * similarity (bge, answer vs reference)."""
+    question, answer, reference = sample["user_input"], sample["response"], sample["reference"]
+    answer_statements = await metric._generate_statements(question, answer)
+    reference_statements = await metric._generate_statements(question, reference)
+    tp, fp, fn = [], [], []
+    factuality = 1.0  # what RAGAS does when either side has no statements
+    if answer_statements and reference_statements:
+        sorted_ = await metric._classify_statements(question, answer_statements, reference_statements)
+        factuality = metric._compute_f1_score(sorted_)
+        tp, fp, fn = ([s.statement for s in group] for group in (sorted_.TP, sorted_.FP, sorted_.FN))
+    similarity = await metric._calculate_similarity(answer, reference) if metric.weights[1] else 0.0
+    score = float(np.average([factuality, similarity], weights=metric.weights))
+    return {"answer_correctness": number(score),
+            "answer_correctness_details": {"tp": tp, "fp": fp, "fn": fn,
+                                           "factuality": number(factuality), "similarity": number(similarity)}}
+
+
+async def judge_correctness(sample: dict, factual: FactualCorrectness, correctness: AnswerCorrectness) -> dict:
+    """Is the answer right and complete, against the golden reference answer (questions that have one)."""
+    return {**await factual_correctness(sample, factual), **await answer_correctness(sample, correctness)}
+
+
+def correctness_scores(row: dict) -> list[tuple[str, float | None, str | None, dict]]:
+    """(name, value, comment, metadata) for the three correctness scores on the Langfuse trace."""
+    missing = [c["claim"] for c in row.get("reference_claims", []) if not c["in_answer"]]  # coverage: with the question
+    fn = [c["claim"] for c in row.get("reference_claims", []) if not c["in_answer_alone"]]  # RAGAS F1: answer alone
+    extra = [c["claim"] for c in row.get("answer_claims", []) if not c["in_reference"]]
+    d = row.get("answer_correctness_details") or {"tp": [], "fp": [], "fn": []}
+
+    def joined(label, xs):
+        return f"{label}: {' | '.join(xs)}" if xs else None
+
+    fc_comment = " || ".join(x for x in (joined("not in the reference", extra), joined("missing from the answer", fn)) if x)
+    ac_comment = " || ".join(x for x in (joined("TP", d["tp"]), joined("FP", d["fp"]), joined("FN", d["fn"])) if x)
+    n_tp = sum(c["in_reference"] for c in row.get("answer_claims", []))
+    return [
+        ("reference_coverage", row.get("reference_coverage"), joined("missing from the answer", missing),
+         {"n_reference_claims": len(row.get("reference_claims", [])), "n_missing": len(missing)}),
+        ("factual_correctness", row.get("factual_correctness"), fc_comment or None,
+         {"tp": n_tp, "fp": len(extra), "fn": len(fn)}),
+        ("answer_correctness", row.get("answer_correctness"), ac_comment or None,
+         {"factuality": d.get("factuality"), "similarity": d.get("similarity")}),
+    ]
+
+
 def relevancy_comment(generated: list[dict]) -> str:
     """"0.91 Who built a chat system? | 0.38 noncommittal What did Yogesh build?" for the Langfuse score."""
     return " | ".join(f"{g['similarity']} {'noncommittal ' if g['noncommittal'] else ''}{g['question']}"
                       for g in generated)
 
 
-async def run_one(q, user, qa, planner, faith, rel, top_k, sem, session_id=None, ctx=None) -> dict:
-    """ctx: (ContextRecall, ContextPrecision), used on questions with a golden reference."""
+async def run_one(q, user, qa, planner, faith, rel, top_k, sem, session_id=None, ctx=None, corr=None) -> dict:
+    """ctx: (ContextRecall, ContextPrecision), on answerable questions (a list question's section route can bring
+    40 chunks: one judge call each). corr: (FactualCorrectness, AnswerCorrectness), on every question with a
+    golden reference (answerable + list)."""
     async with sem:
         start = time.perf_counter()
         row = {"id": q["id"], "type": q["type"], "question": q["question"]}
@@ -169,8 +258,10 @@ async def run_one(q, user, qa, planner, faith, rel, top_k, sem, session_id=None,
             return {**row, "skipped": skipped}
         try:
             row.update(await judge(sample, faith, rel))
-            if ctx and sample["reference"]:
+            if ctx and sample["reference"] and q["kind"] == "answerable":
                 row.update(await judge_context(sample, *ctx))
+            if corr and sample["reference"]:
+                row.update(await judge_correctness(sample, *corr))
         except Exception as e:  # judge down / bad structured output: left out of the averages, not fatal
             row["error"] = f"{type(e).__name__}: {str(e)[:200]}"
         # the scores on the question's Langfuse trace (nothing when tracing is off or the judge failed)
@@ -188,6 +279,8 @@ async def run_one(q, user, qa, planner, faith, rel, top_k, sem, session_id=None,
         tracing.score(result["trace_id"], "context_precision", row.get("context_precision"),
                       comment=f"useful chunks, in rank order: {verdicts}" if verdicts else None,
                       metadata={"chunk_verdicts": verdicts})
+        for name, value, comment, metadata in correctness_scores(row):
+            tracing.score(result["trace_id"], name, value, comment=comment, metadata=metadata)
         row["seconds"] = round(time.perf_counter() - start, 1)
         return row
 
@@ -212,10 +305,12 @@ def print_report(report: dict):
     s = report["summary"]
     print(f"\nRAGAS eval  {report['date']}  judge {report['judge']}  mode {report['mode']}  "
           f"({s['overall']['n']} judged, {s['skipped']} skipped, {s['errors']} errors)\n")
-    print(f"{'':<14}{'n':>4}{'faithfulness':>15}{'relevancy':>12}{'ctx_recall':>12}{'ctx_precision':>15}")
+    print(f"{'':<14}{'n':>4}{'faithfulness':>15}{'relevancy':>12}{'ctx_recall':>12}{'ctx_precision':>15}"
+          f"{'coverage':>10}{'factual':>9}")
     for name, b in [("overall", s["overall"]), *s["by_type"].items()]:
         print(f"{name:<14}{b['n']:>4}{str(b['faithfulness']):>15}{str(b['answer_relevancy']):>12}"
-              f"{str(b['context_recall']):>12}{str(b['context_precision']):>15}")
+              f"{str(b['context_recall']):>12}{str(b['context_precision']):>15}"
+              f"{str(b['reference_coverage']):>10}{str(b['factual_correctness']):>9}")
 
     rows = report["questions"]
     low = sorted((r for r in rows if r.get("faithfulness") is not None and r["faithfulness"] < LOW_FAITHFULNESS),
@@ -243,6 +338,17 @@ def print_report(report: dict):
     print(f"\ncontext_precision < 1: {len(late)} (chunk verdicts in rank order, 1 = useful)")
     for r in sorted(late, key=lambda r: r["context_precision"]):
         print(f"  {r['id']}  {r['context_precision']:.2f}  {r['chunk_verdicts']}  {r['question'][:60]}")
+
+    missed = [r for r in rows if r.get("reference_coverage") is not None and r["reference_coverage"] < 1]
+    print(f"\nreference_coverage < 1: {len(missed)} (reference facts missing from the answer; "
+          f"ctx_recall < 1 too = lost in retrieval, else = dropped by the answer model)")
+    for r in sorted(missed, key=lambda r: r["reference_coverage"]):
+        ctx_recall = r.get("context_recall")
+        print(f"  {r['id']}  coverage {r['reference_coverage']:.2f}  ctx_recall {ctx_recall if ctx_recall is not None else '-'}"
+              f"  factual {r.get('factual_correctness')}  answer_correctness {r.get('answer_correctness')}  {r['question'][:50]}")
+        for c in r["reference_claims"]:
+            if not c["in_answer"]:
+                print(f"        missing: {c['claim']}")
     for r in rows:
         if "skipped" in r and r["skipped"] != "no_answer question" or "error" in r:
             print(f"  {r['id']}  {r.get('skipped') or 'ERROR ' + r['error']}")
@@ -257,12 +363,15 @@ async def main(args):
     llm = make_judge(args.provider)
     faith, rel = Faithfulness(llm=llm), AnswerRelevancy(llm=llm, embeddings=BgeEmbeddings())
     ctx = (ContextRecall(llm=llm), ContextPrecision(llm=llm))
+    # atomicity "high": one fact per claim. The default ("low") kept a whole list as one claim (l01: 9 projects), so one
+    # missing item failed the claim and coverage was all-or-nothing (docs/answer_correctness_plan.md §10)
+    corr = (FactualCorrectness(llm=llm, atomicity="high"), AnswerCorrectness(llm=llm, embeddings=BgeEmbeddings()))
     qa = QAAgent()
     planner = PlannerAgent() if args.mode == "planner" else None
     sem = asyncio.Semaphore(CONCURRENCY)
     session_id = tracing.run_id("ragas", args.mode)
 
-    rows = await asyncio.gather(*(run_one(q, user, qa, planner, faith, rel, args.top_k, sem, session_id, ctx)
+    rows = await asyncio.gather(*(run_one(q, user, qa, planner, faith, rel, args.top_k, sem, session_id, ctx, corr)
                                   for q in questions))
     report = {"date": date.today().isoformat(), "mode": args.mode, "top_k": args.top_k,
               "judge": judge_model_name(args.provider), "session_id": session_id,
